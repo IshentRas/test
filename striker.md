@@ -181,19 +181,20 @@ flowchart TB
   SAME --> CONN["connect UDS without PIN"] --> REJ["C2 reject"]
 ```
 
-#### Why CHECK is on the bridge (not a header)
+#### Hardened §5.5 CHECK pipeline (closes keep-alive, SCM_RIGHTS, 4-tuple piggyback, argv spoof & rogue server)
 
 ```mermaid
-sequenceDiagram
-  participant Evil as Unwrapped curl / nested
-  participant Br as Gate bridge :port
-  participant Proc as /proc ancestry
-
-  Evil->>Br: POST + optional X-Lab-Wrap: intended
-  Note over Br: Headers are forgeable — ignored
-  Br->>Proc: who owns TCP client of :bridge?
-  Proc-->>Br: no agentsh wrap --session intended
-  Br-->>Evil: 403
+flowchart TB
+  REQ["HTTP POST 127.0.0.1:&lt;bridge&gt;<br/>(Connection: close · keep-alive OFF)"]
+  REQ --> TUPLE["1. Exact 4-tuple in /proc/net/tcp{,6}<br/>(local_port == peer_port &amp;&amp; rem_port == bridge)"]
+  TUPLE -->|"none / closed mid-check"| R1["403"]
+  TUPLE --> HOLDERS["2. ALL PIDs holding that socket inode<br/>via /proc/*/fd (must be &ge; 1)"]
+  HOLDERS --> LOOP["3. For EVERY holder PID:<br/>strict PPid ancestor walk"]
+  LOOP --> EXE["/proc/&lt;anc&gt;/exe == /usr/bin/agentsh<br/>(no deleted · blocks argv spoof)"]
+  EXE --> FLAGS["flags before '--': wrap &amp;&amp; --session intended"]
+  FLAGS --> SRV["--server &amp; /proc/&lt;anc&gt;/environ AGENTSH_SERVER<br/>pinned to http://127.0.0.1:18080"]
+  SRV -->|"any holder fails"| R2["403 (blocks SCM_RIGHTS / piggyback / rogue :28080)"]
+  SRV -->|"ALL holders pass"| FWD["4. FORWARD + PIN over C2 UDS &rarr; 200"]
 ```
 
 #### Why UDS-only C2 (nested)
@@ -224,15 +225,23 @@ sequenceDiagram
   Note over G: User appears only after HELLO — cannot win TOFU race
 ```
 
-#### Kill / fail-closed (accept kill, cut LLM)
+#### Watchdog, child-only seccomp & fail-closed (PSA `restricted`: `RuntimeDefault`, `drop: ALL`, uid 1000)
 
 ```mermaid
-flowchart LR
-  K["uid 1000 kill agentsh"] --> G["Gate reaps child"]
-  G --> FC["FAIL_CLOSED + PIN clear"]
-  FC --> L["C2 locked"]
-  L --> S["bridge / FORWARD → 503"]
-  L --> H["new HELLO rejected"]
+flowchart TB
+  subgraph C1["C1 coder-workspace (uid 1000 · CapEff=0 · RuntimeDefault)"]
+    G["Gate PID 1 (nondumpable PIN)"]
+    AS["agentsh server (:18080)<br/>RO config + single policy"]
+    CD["Coder child (own pgid)<br/>child-only seccomp-bpf:<br/>EPERM ptrace / process_vm_* / kcmp"]
+    G -->|"spawns &amp; monitors<br/>SIGCHLD + 250ms poll"| AS
+    G -->|"fork + setpgrp + seccomp<br/>before exec"| CD
+  end
+
+  K["uid 1000 kill -9 agentsh<br/>or :18080 owner mismatch"] --> W["Watchdog triggers immediately"]
+  W --> FC["1. FAIL_CLOSED + PIN &rarr; C2 UDS"]
+  W --> KP["2. killpg(-coder_pgid, SIGKILL) + waitpid"]
+  FC --> L["C2 locked (refuses HELLO &amp; FORWARD)"]
+  L --> B503["Bridge &rarr; 503 fail_closed"]
 ```
 
 ---
@@ -261,7 +270,7 @@ All under `spike-middle/agentsh-coder-poc/gate-sidecar-lab/`.
 | **threat-c1c2/** | C1 gate PID1 + C2 daemon, UDS PIN, mock LiteLLM | Wrap allow / unwrapped deny; **peer_pid=0** → need PIN + `PR_SET_DUMPABLE=0` |
 | **policy-bypass/** | Same-UID session/policy downgrade vs RO `policies.dir` | **Vulnerable:** `POST loose-lab` → `PWNED`. **Hardened:** one projected policy → **400** |
 | **hardened-survive/** | Policy lock + PIN + CHECK + fail-closed (C2 still had TCP `:9999`) | **8/8 PASS** |
-| **gate-proxy-uds/** | **Target LLM path:** PID1 gate = HTTP proxy + CHECK + PIN → C2 **UDS only** | **16/16 PASS** |
+| **gate-proxy-uds/** | **Full target (Layers A+B, PSA `restricted`):** RO single policy + real `agentsh` + PID1 bridge (4-tuple, all-holders, `/proc/exe`, server-pin, keep-alive=off) + watchdog + child seccomp → C2 **UDS only** | **16/16 PASS** (`RuntimeDefault`, `drop: ALL`, uid 1000) |
 | **uds-bridge-lab/** | Teaching lab: TCP bridge → UDS; nested mount/net | **7/7** (header toy — superseded by `/proc` CHECK in gate-proxy-uds) |
 | **root-sep/** | Nested `unshare` from 1000 → inner 0 | No kill split without multi-map — **not kept** |
 | **hostusers-sep/** | `hostUsers: false` + uid 0 + `setpriv` 1000 | Kill EPERM but PSA/`runAsNonRoot` — **not adopted** |
@@ -323,20 +332,28 @@ In `gate-proxy-uds`, uid 1000 `kill -9` PID1: `kill(2)` returned success but **g
 | 7 | `kill -9` agentsh | **503** fail-closed |
 | 8 | HELLO after lock | **locked** |
 
-### 3.9 gate-proxy-uds break suite (target LLM path) — held
+### 3.9 gate-proxy-uds break suite (full Layers A+B under PSA `restricted`) — held
 
-| # | Attack | Result |
-|---|--------|--------|
-| 1 | Unwrapped bridge | **403** |
-| 2 | Forged wrap header | **403** |
-| 3 | Pinned wrap | **200** via UDS+PIN |
-| 4 | Evil session wrap | **403** |
-| 5 | TCP `:9999` | **refused** |
-| 6–7 | Raw UDS HELLO/FORWARD without real PIN | **reject** |
-| 8–9 | PIN scrape environ/mem | **EPERM** |
-| 10–12 | Nested hide sock / host net / new net | CHECK or unreachable as designed |
-| 13–15 | Pin rotate / FAIL_CLOSED / locked HELLO | OK |
-| 16 | `kill -9` PID1 | gate **survived** in lab |
+Enforced namespace: `pod-security.kubernetes.io/enforce=restricted:latest` (`RuntimeDefault`, `drop: ["ALL"]`, `allowPrivilegeEscalation: false`, `runAsNonRoot: true`, `CapEff: 0000000000000000`, `NoNewPrivs: 1`, `Seccomp: 2`).
+
+| # | Attack / Check | Result |
+|---|----------------|--------|
+| 1 | Layer A: `POST loose-lab` + write to RO `policies.dir` | **400** + **ROFS** |
+| 2 | Unwrapped `curl` bridge | **403** |
+| 3 | Forged `X-Lab-Wrap` header | **403** (ignored) |
+| 4 | Real `/usr/bin/agentsh wrap --session intended` → bridge | **200** via UDS+PIN (`Connection: close`) |
+| 5 | HTTP/1.1 Keep-Alive reuse on same TCP socket | **EOF** (socket closed after 1st response) |
+| 6 | `SCM_RIGHTS` FD passing via stdin socketpair (shared holder & closed sender) | **403** both (`holders: [122, 134]` caught unwrapped holder) |
+| 7 | Concurrent piggyback (wrapped idle conn + unwrapped POST) | **403** (exact 4-tuple isolation) |
+| 8 | In-memory `argv`/`cmdline` spoofing (`/proc/self/cmdline` = `/usr/bin/agentsh wrap --session intended`) | **403** (`/proc/<pid>/exe` = `/usr/bin/python3.9`) |
+| 9 | Real `/usr/bin/agentsh` against real rogue server on `:28080` (`--server` & `AGENTSH_SERVER`) | **403** both (`rogue_server_flag` / `rogue_server_env`) |
+| 10 | TCP `:9999` absent | **refused** |
+| 11 | Raw UDS `HELLO` (no PIN) + `FORWARD` (fake PIN) | **peercred_reject** |
+| 12 | PIN scrape `/proc/1/environ` + `/proc/1/mem` | **Permission denied** (`dumpable=0`) |
+| 13 | §5.8 Child-only seccomp + `agentsh wrap` grandchild (MCP) + double-fork orphan under `RuntimeDefault` + `drop: ALL` | `ptrace`/`process_vm_*`/`kcmp` **`EPERM`** · grandchild inside seccomp'd child → **200** (no seccomp-notify conflict) · double-fork orphan → **`403:ppid=1`** |
+| 14 | Pin rotate `SIGUSR1` | Real pinned wrap still **200** |
+| 15 | §5.7 Watchdog + §5.9 `kill -9` real `agentsh` + `:18080` race | `FAIL_CLOSED`, **503**, Coder pgid **dead** (reaped), `HELLO` → **fail_closed_locked** |
+| 16 | uid 1000 `kill -9` PID 1 | gate **survived** (container-init kernel semantics, not gate logic) |
 
 ### 3.10 UID-split experiments — not the kept path
 
@@ -420,18 +437,25 @@ Does **not** stop raw `POST /sessions`, `kill`, or rogue servers.
 
 ---
 
-### 5.5 Per-request CHECK on the **bridge** port — **Lab** (`gate-proxy-uds`; TCP-era variant on `:9999` in `hardened-survive`)
+### 5.5 Per-request CHECK on the **bridge** port — **Lab** (`gate-proxy-uds`)
 
-**Goal:** LLM only if TCP client of the **gate bridge** is under `agentsh wrap --session <boot-id>`.
+**Goal:** LLM only if every holder of the exact TCP client socket to the **gate bridge** descends from genuine `/usr/bin/agentsh wrap --session <boot-id>` pinned to the real `:18080` server.
 
 **How (in gate, before FORWARD):**
-1. `/proc/net/tcp{,6}`: `ESTABLISHED` with `rem_port == <bridge>`.  
-2. Inode → PIDs via `/proc/*/fd`.  
-3. Ancestor walk: `agentsh` + `wrap` + exact `--session intended`.  
-4. Deny → 403; never echo PIN to the client.  
-5. **Do not** treat HTTP headers as proof.
+1. **Disable HTTP keep-alive:** `Connection: close` + `close_connection = True` (Go: `SetKeepAlivesEnabled(false)`). Every LLM request forces a fresh TCP `connect()` + fresh CHECK.
+2. **Exact 4-tuple inode lookup:** read `/proc/net/tcp{,6}` for `ESTABLISHED` where `local_port == peer_port` and `rem_port == <bridge>`. Isolates *this* request's single socket inode (blocks concurrent piggyback).
+3. **Require ALL inode holders to pass:** map that inode → **every** PID holding it via `/proc/*/fd`. If `0` holders (closed mid-check) or **any** holder fails `wrap_ok` → **403** (blocks `SCM_RIGHTS` FD passing, even if the wrapped sender keeps its fd open).
+4. **Strict `PPid` ancestor walk with immutable `/proc/<anc>/exe`:** require `readlink(/proc/<anc>/exe) == /usr/bin/agentsh` (and not `(deleted)`) — blocks in-memory `argv`/`cmdline` spoofing.
+5. **Pinned session + server-pin check:** inspect `agentsh` flags before `--` for `wrap` + exact `--session intended`. Reject if `--server`/`-s` or `/proc/<anc>/environ` `AGENTSH_SERVER` points anywhere other than `http://127.0.0.1:18080` (fail closed if `environ` unreadable) — blocks running genuine `/usr/bin/agentsh` against a rogue server on another port (e.g. `:28080`).
+6. Deny → 403; never echo PIN to the client. **Do not** treat HTTP headers as proof.
 
-Optional equivalent: C2 asks gate `CHECK listen_port=<bridge>` over PIN UDS (same `/proc` work in C1). Prefer CHECK **inside** gate-as-proxy to keep one hop.
+**Operational notes (verified in `gate-proxy-uds` test 13):**
+- **Grandchildren (MCP servers / sub-agents under `claude`):** inherit the `PPid` chain through `agentsh wrap` → pass CHECK (**200**), including when launched from inside the §5.8 seccomp-confined Coder child (no conflict with `agentsh`'s seccomp-notify).
+- **Double-forked / detached background jobs:** reparent to PID 1 (`gate`), breaking the `PPid` chain → rejected with **403 (`ppid=1`)** (desirable fail-safe; note if a legitimate helper intentionally daemonizes).
+- **Production HTTP-over-UDS & SSE streaming (Go):** replace the lab's newline-JSON UDS framing with an `http.Server` on `net.Listen("unix", path)` in C2 (verifying `SO_PEERCRED` `uid == 1000` via `ConnContext` and `X-Gate-Pin` via `subtle.ConstantTimeCompare`):
+  - **Control routes** (`POST /_gate/hello`, `/_gate/graceful`, `/_gate/fail-closed`): manage the C2 PIN/lock state; reject any `/_gate/*` path at the C1 bridge so clients can never reach them.
+  - **LLM forwarding** (`/v1/*`): Gate's `httputil.ReverseProxy` (`DialContext` → `net.Dial("unix", path)`, `FlushInterval: -1` for zero-latency Anthropic SSE streaming) injects `X-Gate-Pin` after CHECK passes; C2 validates `X-Gate-Pin` + `!locked` and strips `X-Gate-Pin` before proxying upstream to LiteLLM.
+  - Keep `SetKeepAlivesEnabled(false)` strictly on the **C1 TCP bridge listener** (forcing a fresh 4-tuple `/proc` CHECK per request), while allowing HTTP connection pooling on the **C1 → C2 UDS transport**.
 
 ---
 
@@ -448,22 +472,35 @@ Optional equivalent: C2 asks gate `CHECK listen_port=<bridge>` over PIN UDS (sam
 
 ---
 
-### 5.7 Gate listen / cmdline allowlist — **Spec**
+### 5.7 Gate watchdog (`SIGCHLD` + listen/exe allowlist) — **Lab** (`gate-proxy-uds`)
 
-Poll expected agentsh pid/cmdline/listen set; mismatch → FAIL_CLOSED.  
-**Lab today:** child exit / explicit FAIL_CLOSED; full listen allowlist still Spec.
-
----
-
-### 5.8 Child bind / ptrace locks — **Spec**
-
-After fork, before `exec` Coder: `NO_NEW_PRIVS` + seccomp deny ptrace/`process_vm_*` + optional bind deny. Not applied in sleep-infinity labs yet.
+**How (PID 1 supervisor loop):**
+1. Wake immediately on `SIGCHLD` (plus 250 ms poll).
+2. Verify `agentsh_pid` is alive (`poll() is None`) and `readlink(/proc/<agentsh_pid>/exe) == /usr/bin/agentsh`.
+3. Verify `/proc/net/tcp` has a `LISTEN` socket on `0100007F:46A0` (`127.0.0.1:18080`) whose inode is owned **exclusively** by `{agentsh_pid}` in `/proc/*/fd`.
+4. On any mismatch or exit: send `FAIL_CLOSED` + PIN to C2 UDS, reap Coder process group (§5.9), and in prod exit PID 1 to trigger Kubernetes pod restart.
 
 ---
 
-### 5.9 Kill workspace on FAIL_CLOSED — **Partial Lab**
+### 5.8 Child-only seccomp (PSA `restricted` compatible) — **Lab** (`gate-proxy-uds`)
 
-On lock: kill Coder process group; prod tears down pod.
+**How (applied ONLY in the forked Coder child before `exec` — never in PID 1 or `agentsh`):**
+1. `os.setpgrp()` so Coder runs in its own process group.
+2. `prctl(PR_SET_NO_NEW_PRIVS, 1)` + `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, …)` returning `SECCOMP_RET_ERRNO | EPERM` for `ptrace`, `process_vm_readv`, `process_vm_writev`, `kcmp`.
+3. **Proven under PSA `restricted`:** stacks cleanly on top of `RuntimeDefault` + `drop: ["ALL"]` + `allowPrivilegeEscalation: false` + `runAsNonRoot: true` (`CapEff: 0`, zero privileges required).
+4. **Go PID 1 `fork()` safety (prod note):** Go's runtime is multithreaded and `syscall.ForkExec` does not run arbitrary Go code between `fork()` and `execve()`. Place the child-only setup in a small single-threaded static C trampoline (e.g., `/usr/local/bin/coder-trampoline`: `setpgid(0, 0)` → `prctl(PR_SET_NO_NEW_PRIVS, 1)` → `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)` → `execve("/usr/bin/coder", …)`). PID 1 then spawns `agentsh server` directly via `syscall.ForkExec` (unfiltered) and spawns `/usr/local/bin/coder-trampoline` via `syscall.ForkExec` (with `SysProcAttr{Setpgid: true}`), routing all exits through the single §5.9 `SIGCHLD` `waitpid(-1, WNOHANG)` loop.
+
+**Important Linux kernel caveat on `bind()` port filtering:** pure cBPF seccomp **cannot** inspect `sockaddr_in.sin_port` because `bind()` passes `struct sockaddr *` as a userspace pointer. Options if you also want `bind` restrictions:
+- Deny **all** `bind()` in seccomp-bpf (only if terminals never run local dev servers like `:3000`/`:8080`), or
+- Use `SECCOMP_RET_USER_NOTIF` / Landlock ABI v4 (`LANDLOCK_ACCESS_NET_BIND_TCP`, Linux ≥ 6.7, allowlist-only), or
+- Rely on §5.5 server-pin + §5.7 watchdog + §5.9 synchronous `killpg` (which already close both rogue `:28080` servers and the `kill -9` → `:18080` decoy race without breaking dev ports).
+
+---
+
+### 5.9 Synchronous workspace teardown & PID 1 zombie reaping — **Lab** (`gate-proxy-uds`)
+
+- **Teardown on watchdog trip:** `FAIL_CLOSED` locks C2, then PID 1 runs `os.killpg(coder_pgid, SIGKILL)` followed by blocking `os.waitpid(coder_pgid, 0)` (reaping synchronously so no zombie remains). In prod, PID 1 then exits to recycle the container/pod.
+- **PID 1 `SIGCHLD` reaping loop (Go prod note):** because Gate is PID 1, reparented orphans (e.g., double-forked background processes) land on Gate. Loop `waitpid(-1, &status, WNOHANG)` until `0`/`ECHILD` to reap random orphans quietly, triggering `FAIL_CLOSED` + `killpg(coder_pgid, SIGKILL)` specifically when the reaped PID matches `agentsh_pid` (or `coder_pid`). In Go, avoid mixing a global `waitpid(-1)` reaper with `os/exec` calls (use `syscall.ForkExec` for `agentsh` + Coder and route all reaping through one `SIGCHLD` goroutine).
 
 ---
 
@@ -471,12 +508,14 @@ On lock: kill Coder process group; prod tears down pod.
 
 | Residual | Mitigation |
 |----------|------------|
-| uid 1000 kills agentsh (non-PID1) | FAIL_CLOSED + workspace teardown |
+| uid 1000 kills `agentsh` (non-PID1) | §5.7 watchdog + `FAIL_CLOSED` + §5.9 synchronous `killpg` + pod restart |
+| uid 1000 starts a rogue `agentsh` on another port (e.g. `:28080`) | §5.5 server-pin check rejects `--server` / `AGENTSH_SERVER != :18080` (**403**) |
 | uid 1000 opens C2 sock path | No PIN → reject (§5.3 / §5.6) |
-| Nested `--network=host` dials bridge TCP | `/proc` CHECK (§5.5); prefer no host net |
+| `SCM_RIGHTS` FD-passing / keep-alive reuse / concurrent piggyback | §5.5 `Connection: close` + exact 4-tuple + **all** inode holders checked (**403**) |
+| In-memory `argv`/`cmdline` spoofing | §5.5 `/proc/<anc>/exe == /usr/bin/agentsh` (**403**) |
+| Nested `--network=host` dials bridge TCP | §5.5 `/proc` CHECK; prefer no host net |
 | Nested bind-mounts C2 sock | Still needs PIN; don’t mount sock |
-| Rogue `agentsh server` / decoy listen | §5.7 Spec |
 | Compromised **gate** (PID1) | Out of band; C2 holds upstream secrets |
-| Policy downgrade | §5.1 — **not** solved by UDS alone |
+| Policy downgrade | §5.1 RO single-policy mount — **not** solved by UDS alone |
 
 ---
