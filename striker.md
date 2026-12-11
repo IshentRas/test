@@ -518,4 +518,21 @@ Does **not** stop raw `POST /sessions`, `kill`, or rogue servers.
 | Compromised **gate** (PID1) | Out of band; C2 holds upstream secrets |
 | Policy downgrade | §5.1 RO single-policy mount — **not** solved by UDS alone |
 
+
+#!/usr/bin/env bash
+# /usr/local/bin/claude-wrapped
+exec /usr/bin/agentsh wrap --session intended --server http://127.0.0.1:18080 -- \
+  bash -c '
+    if [ -n "${GITLAB_API_URL:-}" ]; then
+      export GIT_CONFIG_COUNT=3
+      export GIT_CONFIG_KEY_0="url.${GITLAB_API_URL%/}/.insteadOf"
+      export GIT_CONFIG_VALUE_0="https://app.gitlab.placeholder.com/"
+      export GIT_CONFIG_KEY_1="url.${GITLAB_API_URL%/}/.insteadOf"
+      export GIT_CONFIG_VALUE_1="git@app.gitlab.placeholder.com:"
+      export GIT_CONFIG_KEY_2="credential.helper"
+      export GIT_CONFIG_VALUE_2=""
+    fi
+    exec claude "$@"
+  ' _ "$@"
+
 ---
