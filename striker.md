@@ -55,6 +55,7 @@ flowchart TB
 
     KDCRELAY -->|"Match only"| REAL_KDC
     AIPROXY --> LLM_API
+```
 
 How Each Layer Works
  * Scoped Rollout (NetworkPolicy + Terraform Label)
