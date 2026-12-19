@@ -1,335 +1,238 @@
-# High-Assurance AI Coding Workspace Architecture
+# High-assurance AI coding workspace
 
-## Overview
-This architecture enforces **AI egress provenance**, **tamper detection**, and **Kerberos principal filtering** inside Coder workspaces on Kubernetes/OpenShift without requiring `privileged` pods, `CAP_BPF`, or `CAP_NET_ADMIN`.
+This is the composed target. It uses the process, UID, and Kerberos paths that the labs actually ran.
+
+**Baseline:** PSA `restricted` (`RuntimeDefault`, `drop: ALL`, `runAsNonRoot`, no `hostUsers`). C1 user, gate, and agentsh share **uid 1000**. C2 is **uid 1001 / gid 1000**. No `privileged`, `CAP_BPF`, or `CAP_NET_ADMIN`.
+
+Gate is **not** root. Same UID is the operating assumption: API keys in C1, `0600` files owned by 1000, and `kill` of non-PID1 processes are all reachable by the workspace user.
+
+| Path | Status |
+|------|--------|
+| Gate PID1 + PIN + `/proc` CHECK + C2 UDS | Proven: `gate-proxy-uds` **16/16** |
+| Kerberos AS-REQ filter + deny `:88` | Proven: Kind `krb5-filter` |
+| Default MIT FILE TGT cache readable by uid 1000 | Proven: Docker probe, 2026-12-19 |
+| Coder Terraform label, HTTPS/mTLS relay, AI proxy product, UDS witness, `coder ssh` lockdown | Architecture intent |
 
 ---
 
-## Architecture Diagram
+## 1. What each control actually does
+
+| Goal | Preventative | Detective |
+|------|--------------|-----------|
+| LLM only through pinned `agentsh wrap` | Gate bridge `/proc` CHECK; C2 accepts FORWARD only with the gate PIN | Watchdog / UDS EOF → C2 fail-closed |
+| Policy stays the workspace profile | RO ConfigMap `policies.dir` with one projected YAML | `POST` other policy → 400; write → ROFS |
+| TGT only for the bound principal | NetworkPolicy deny `:88`; kdc-relay compares AS-REQ `cname@realm` to the SA allow map | Relay `DENY` log; uid 1000 read of `/tmp/krb5cc_1000` after a successful `kinit` |
+| Direct internet / laptop tunnel | NetworkPolicy + disable `coder ssh` (intent) | Witness on unexpected UDS EOF (intent) |
+
+`krb5.conf` does not enforce the principal. `PR_SET_DUMPABLE=0` does not make gate root, and it does not hide `/tmp/krb5cc_1000` from uid 1000.
+
+---
+
+## 2. Topology
+
+C1 and C2 share the pod netns. They do **not** share a PID namespace (`shareProcessNamespace: false`), so `SO_PEERCRED` pid is not usable across the UDS. Auth on that socket is the gate PIN.
 
 ```mermaid
 flowchart TB
-    TF["Coder Terraform Template<br/>Labels pod: <b>security-tier=restricted-agent</b>"]
+  TF["Coder Terraform<br/>label security-tier=restricted-agent"]
 
-    subgraph POD["Workspace Pod (Shared netns / IPC)"]
-        direction LR
-
-        subgraph C1["C1: coder-workspace (User UID)"]
-            direction TB
-            GATE["PID 1: gate<br/>(root:root, 0711, PR_SET_DUMPABLE=0)"]
-            AGENTSH["agentsh (proxy mode)<br/>Bound to :18080"]
-            KINIT["kinit / k5start<br/>(krb5.conf → :8888 TCP)"]
-
-            GATE -->|"Starts at boot"| AGENTSH
-        end
-
-        subgraph C2["C2: daemon Sidecar (Diff UID, Same Group)"]
-            direction TB
-            DAEMON["daemon<br/>• Holds Projected SA Token (JWT)<br/>• Monitors gate UDS EOF<br/>• Verifies gate ancestry<br/>• Local KDC forwarder (:8888)<br/>• No static keys in C1"]
-        end
-
-        GATE <==>|"UDS (1): Heartbeat / Ancestry<br/>(Fail-closed on EOF)"| DAEMON
-        AGENTSH -->|"Anthropic / LLM traffic"| DAEMON
-        KINIT -->|"TCP :8888"| DAEMON
+  subgraph POD["Workspace pod · shared netns · PSA restricted"]
+    subgraph C1["C1 coder-workspace · uid 1000"]
+      GATE["gate = PID 1 · uid 1000<br/>PR_SET_DUMPABLE=0<br/>PIN in memory<br/>HTTP bridge + /proc CHECK"]
+      AGENTSH["agentsh server :18080<br/>RO single policy"]
+      CLAUDE["agentsh wrap --session intended<br/>ANTHROPIC_BASE_URL → gate bridge"]
+      KINIT["kinit / k5start<br/>krb5.conf → 127.0.0.1:8888"]
+      CC["FILE TGT cache<br/>/tmp/krb5cc_1000 mode 0600"]
+      GATE -->|"starts after HELLO"| AGENTSH
+      CLAUDE -->|"HTTP bridge"| GATE
+      KINIT --> CC
     end
 
-    NP["NetworkPolicy (security-tier=restricted-agent)<br/><b>DENY</b> TCP/UDP :88 (Direct KDC) & direct internet<br/><b>ALLOW</b> CoreDNS (:53), kdc-relay (:8888), AI Proxy (:443)"]
-
-    subgraph OOP["Out-of-Pod Services"]
-        direction TB
-        KDCRELAY["<b>kdc-relay (:8888 / HTTPS)</b><br/>1. Verify JWT → allowed user<br/>2. Parse AS-REQ ASN.1 cname<br/>3. Mismatch? DROP + OTEL log"]
-        AIPROXY["<b>External AI Proxy (:443)</b><br/>1. Verify JWT + WORKSPACE_ID<br/>2. Pull user key into memory"]
-        WITNESS["<b>K8s witness (read-only RBAC)</b><br/>On UDS EOF: check Pod Events<br/>(OOMKilled vs USER_TAMPER)"]
+    subgraph C2["C2 daemon · uid 1001 · gid 1000"]
+      DAEMON["UDS only · PIN HELLO/FORWARD<br/>holds projected SA JWT<br/>KDC forwarder 127.0.0.1:8888<br/>upstream secrets stay in C2"]
     end
 
-    REAL_KDC["Real KDC (:88)"]
-    LLM_API["LLM API (Anthropic)"]
-
-    TF -.-> POD
-    C1 -.->|"Direct :88 / Internet"| NP
-    NP -.->|"Dropped at veth"| DROP(["BLOCKED"])
-
-    DAEMON -->|"HTTPS / mTLS + JWT"| KDCRELAY
-    DAEMON -->|"HTTPS / mTLS + JWT"| AIPROXY
-    DAEMON -.->|"On unexpected EOF"| WITNESS
-
-    KDCRELAY -->|"Match only"| REAL_KDC
-    AIPROXY --> LLM_API
-```
-
-How Each Layer Works
- * Scoped Rollout (NetworkPolicy + Terraform Label)
-   * Coder Terraform tags restricted workspaces with security-tier: restricted-agent.
-   * A single NetworkPolicy (or CiliumNetworkPolicy) applies only to pods carrying that label, denying direct TCP/UDP port 88 and direct internet egress while leaving unrestricted workspaces untouched.
- * Tamper-Resistant Process Pair (C1 gate + C2 daemon)
-   * gate runs as PID 1 in C1 (root:root, 0711, PR_SET_DUMPABLE=0), blocking same-UID SIGKILL (kill -9) and /proc/1/mem inspection.
-   * daemon runs in C2 under a separate UID (same Unix group) and listens on a shared Unix Domain Socket (UDS).
-   * Any abrupt io.EOF without a graceful shutdown frame triggers a fail-closed lock and alerts the out-of-pod witness, which checks pod Events to distinguish genuine OOMKilled / teardown events from USER_TAMPER.
- * Zero Static Keys & AI Traffic Provenance (agentsh → External AI Proxy)
-   * gate starts the trusted agentsh server on 127.0.0.1:18080 at boot so users cannot hijack the default port with a rogue instance.
-   * agentsh exec / wrap explicitly pass --server 127.0.0.1:18080; daemon checks with gate to confirm provenance belongs to the trusted agentsh process tree.
-   * C1 never holds static API keys. daemon authenticates to the External AI Proxy using the pod's Projected ServiceAccount Token (JWT) and WORKSPACE_ID; the proxy injects the user's key from memory.
- * Unbypassable Kerberos Principal Filtering (kinit → kdc-relay)
-   * Because KRB5_CONFIG can override /etc/krb5.conf, direct TCP/UDP port 88 egress is blocked at the NetworkPolicy layer.
-   * C1's krb5.conf points to C2 (127.0.0.1:8888), which forwards the bytes with the pod's Projected SA Token to the out-of-pod kdc-relay.
-   * kdc-relay verifies the JWT, parses the plaintext ASN.1 cname in the Kerberos AS-REQ, and only forwards to the real KDC on port 88 when the principal matches the authorized workspace user.
- * Laptop Tunnel Lockdown (coder ssh)
-   * Disabling coder ssh and port forwarding (CODER_BROWSER_ONLY=true / CODER_AGENT_BLOCK_*) prevents local laptop agents from pulling restricted files or tunneling traffic via ssh -R.
-
-# Kerberos principal filter — Kind lab (full logic)
-
-**Status:** proven on Kind `krb5-filter` (2026-12-19).  
-**Scope of this lab:** Kerberos TGT path only. Not gate PID1, AI proxy, UDS witness, or `coder ssh` lockdown.
-
-Reproduce: `./scripts/run-kind.sh`  
-Teardown: `kind delete cluster --name krb5-filter`
-
----
-
-## 1. Problem this lab proves
-
-A workspace user can own two Kerberos accounts, e.g. `bob@LAB.LOCAL` and `bob_permitted@LAB.LOCAL`.
-
-| Control | Stops `kinit bob`? |
-|---------|-------------------|
-| `krb5.conf` `default_principal` | No — only a default |
-| Hide `bob` keytab | Yes, but only if the secret never enters the pod |
-| **This lab** | Yes — even if **both** keytabs are in C1 |
-
-The relay allows a TGT request only when:
-
-```text
-AS-REQ cname@realm  ==  principal bound to this workspace ServiceAccount
-```
-
-Lab bind:
-
-```text
-SA  krb5-filter/workspace-c2  →  bob_permitted@LAB.LOCAL
-```
-
----
-
-## 2. Why two hops (C2 `:8888` + out-of-pod relay)
-
-`KRB5_CONFIG` can override `/etc/krb5.conf`. If C1 can dial the real KDC on TCP/UDP **88**, the agent skips the filter.
-
-So:
-
-1. Workspace `krb5.conf` points at **`127.0.0.1:8888`** (C2 in the same pod netns).
-2. NetworkPolicy on `security-tier=restricted-agent` **denies egress to :88**.
-3. Only C2 may talk to **kdc-relay :8888**, and the relay talks to KDC :88.
-
-Kind’s default CNI (`kindnet`) does **not** enforce NetworkPolicy. This lab installs **Calico**.
-
-No `privileged`, `CAP_BPF`, or `CAP_NET_ADMIN` on the workspace pod.
-
----
-
-## 3. Topology
-
-```mermaid
-flowchart LR
-  subgraph WS["workspace pod  security-tier=restricted-agent"]
-    C1["C1 uid 1000<br/>kinit + krb5.conf → 127.0.0.1:8888<br/>keytabs: bob + bob_permitted"]
-    C2["C2 uid 1001<br/>listen 127.0.0.1:8888<br/>SA workspace-c2 JWT"]
-    C1 -->|"Kerberos TCP frames"| C2
+    GATE <-->|"UDS HELLO/FORWARD + PIN<br/>EOF → fail-closed"| DAEMON
+    KINIT -->|"Kerberos TCP :8888"| DAEMON
   end
 
-  NP["NetworkPolicy<br/>allow DNS + relay:8888<br/>deny :88"]
-  RELAY["kdc-relay Go<br/>TokenReview + AS-REQ cname"]
-  KDC["MIT KDC<br/>bob, bob_permitted<br/>:88"]
+  NP["NetworkPolicy security-tier=restricted-agent<br/>ALLOW DNS :53, kdc-relay :8888, AI proxy<br/>DENY KDC :88 and direct internet"]
 
-  C2 -->|"JWT frame then Kerberos"| RELAY
-  RELAY -->|"only if cname allowed"| KDC
-  WS -.-> NP
+  RELAY["kdc-relay<br/>TokenReview SA → allow map<br/>AS-REQ cname@realm must match"]
+  AIPROXY["AI proxy<br/>JWT + workspace id<br/>injects user key from memory"]
+  KDC["Real KDC :88"]
+  LLM["LLM API"]
+
+  TF -.-> POD
+  C1 -.-> NP
+  DAEMON -->|"JWT + Kerberos"| RELAY
+  DAEMON -->|"JWT"| AIPROXY
+  RELAY -->|"cname match only"| KDC
+  AIPROXY --> LLM
 ```
 
-Out of lab (architecture only): Coder Terraform label, gate dumpable=0, AI proxy, witness.
+Lab ports that matter:
+
+| Listener | Who | Role |
+|----------|-----|------|
+| Gate HTTP bridge (`:18099` in `gate-proxy-uds`) | C1 gate, uid 1000 | Claude / wrap traffic. CHECK runs here. |
+| agentsh `:18080` | C1 agentsh, uid 1000 | Session API. Watchdog requires this owner. |
+| C2 UDS `/var/run/c2/c2.sock` mode `0660` `1001:1000` | C2 | Only PIN-authenticated HELLO/FORWARD. No TCP `:9999`. |
+| `127.0.0.1:8888` | C2 | Local Kerberos hop. Localhost is outside egress NetworkPolicy. |
 
 ---
 
-## 4. Components
+## 3. Gate is uid 1000
 
-| Piece | Where | Role |
-|-------|--------|------|
-| Kind cluster | `kind.yaml` | `disableDefaultCNI`, pod CIDR `192.168.0.0/16` |
-| Calico | applied by `run-kind.sh` | Makes NetworkPolicy real |
-| Image `krb5-filter:lab` | `Dockerfile` | Ubuntu + MIT krb5 + Go relay binary + C2 Python forwarder |
-| KDC | pod `kdc` | Realm `LAB.LOCAL`; principals `bob`, `bob_permitted`; keytabs on `/shared` |
-| kdc-relay | pod `kdc-relay`, SA `kdc-relay` | Out-of-pod filter; ClusterRole `system:auth-delegator` for TokenReview |
-| Workspace | pod `workspace` | C1 + C2, SA `workspace-c2`, NP label |
-| Allow map | env `ALLOW_MAP` | `krb5-filter/workspace-c2=bob_permitted@LAB.LOCAL` |
+Kept path from the gate labs: user, gate, and agentsh are all **uid 1000**. Root separation (`hostUsers: false` + uid 0, nested `unshare`) was tried and not adopted.
 
-C1 and C2 share the pod network namespace, so C1’s `kinit` to `127.0.0.1:8888` hits C2. Localhost is not subject to the egress NetworkPolicy.
+Startup order:
+
+1. Gate is PID 1.
+2. `prctl(PR_SET_DUMPABLE, 0)`, then mint the PIN in memory. The PIN is never placed in environ.
+3. Wait for the C2 socket, send `HELLO` with the PIN.
+4. Only after HELLO succeeds, start agentsh, then Coder.
+
+What dumpable=0 does: uid 1000 reads of `/proc/1/environ` and `/proc/1/mem` return permission denied, so the PIN stays in gate memory. Yama `ptrace_scope=0` does not undo nondumpable.
+
+What dumpable=0 does not do:
+
+- It does not stop uid 1000 from opening files owned by uid 1000, including `/tmp/krb5cc_1000`.
+- It does not make gate a different UID.
+- PID 1 `kill -9` survival in `gate-proxy-uds` was container-init kernel behaviour (`kill(2)` returned success, gate stayed alive). Do not treat that as a portable gate property.
+
+Same-UID `connect()` to the C2 socket is possible. C2 still rejects HELLO/FORWARD without the PIN.
 
 ---
 
-## 5. End-to-end request path
+## 4. LLM path
 
-### 5.1 C1 `kinit`
+Claude never opens the C2 socket. Only gate holds the PIN.
 
-Default config (`ConfigMap krb5-client`):
+1. Gate listens on the localhost HTTP bridge. `ANTHROPIC_BASE_URL` points at that bridge.
+2. Each request uses `Connection: close`. Gate maps the TCP 4-tuple in `/proc/net/tcp`.
+3. CHECK requires a real `/usr/bin/agentsh` (`/proc/<pid>/exe`), `wrap --session intended`, and `--server` / `AGENTSH_SERVER` pinned to `http://127.0.0.1:18080`. Client headers are ignored.
+4. On success, gate `FORWARD`s over the UDS with the PIN. C2 talks upstream. C1 never holds the static API key.
 
-```ini
-[libdefaults]
-  default_realm = LAB.LOCAL
-  udp_preference_limit = 1          # TCP only
-[realms]
-  LAB.LOCAL = {
-    kdc = 127.0.0.1:8888
-  }
-```
+Policy lock is separate: `policies.dir` is a read-only ConfigMap directory projecting **one** profile. Session create cannot select `loose-lab`.
 
-`kinit -kt /keytabs/<name>.keytab <principal>` sends a Kerberos **AS-REQ** (APPLICATION 10, first byte `0x6a`).  
-`cname` and `realm` in the AS-REQ body are **plaintext**. The relay does not decrypt the request.
+Fail-closed: uid 1000 `kill -9` of agentsh, or `:18080` owner mismatch, makes gate send `FAIL_CLOSED` on the UDS. C2 locks, the bridge returns 503, and gate `killpg`s the Coder process group. Graceful gate restart sends `GRACEFUL_SHUTDOWN`, clears the PIN, and accepts a new HELLO. The PIN is not rotated on a timer.
 
-Preauth usually means **two** AS-REQs on the same TCP session. The relay checks **every** AS-REQ, not only the first.
+`gate-proxy-uds` held this under PSA restricted: unwrapped curl 403, forged wrap header 403, pinned wrap 200, raw UDS without PIN rejected, PIN scrape denied, agentsh kill → fail-closed.
 
-### 5.2 C2 forwarder (`c2_forwarder.py`)
+---
 
-Still Python in this lab (only the relay was ported to Go).
+## 5. Kerberos principal filter
 
-On each accept from localhost:
+A workspace user can hold two principals, for example `bob@LAB.LOCAL` and `bob_adm@LAB.LOCAL`. Both keytabs may be present in C1. Possession of `bob.keytab` is not enough if the relay drops `cname=bob@LAB.LOCAL`.
 
-1. Read projected SA token from `/var/run/secrets/kubernetes.io/serviceaccount/token`.
-2. Dial `kdc-relay.krb5-filter.svc:8888`.
-3. Send **one lab framing prefix**: 4-byte big-endian length + JWT bytes.  
-   This prefix is **not** Kerberos; it is how C2 authenticates the workspace to the relay.
-4. Then copy Kerberos TCP frames both ways (same 4-byte length prefix MIT krb5 uses).
+### 5.1 Why two hops
 
-C2 does **not** inspect `cname`. Filtering is only on the relay.
+`KRB5_CONFIG` can override `/etc/krb5.conf`. If C1 can dial the real KDC on TCP/UDP 88, `kinit` skips the filter.
 
-### 5.3 Go relay (`kdc-relay/main.go`)
+1. Workspace `krb5.conf` sets `kdc = 127.0.0.1:8888` and `udp_preference_limit = 1`.
+2. NetworkPolicy on `security-tier=restricted-agent` denies egress to `:88`.
+3. C2 accepts localhost `:8888`, prepends the projected SA JWT, and forwards to kdc-relay.
+4. The relay talks to KDC `:88` only after the name check.
 
-Per connection:
+Kind needs Calico. kindnet does not enforce NetworkPolicy.
 
-1. Read JWT frame.
-2. `POST` TokenReview to the apiserver using the relay’s own SA token.  
-   Username must be `system:serviceaccount:<ns>:<sa>`.
-3. Look up `ALLOW_MAP["<ns>/<sa>"]`. Missing → drop.
-4. Read first Kerberos frame. If it is an AS-REQ, unmarshal with `gokrb5` `messages.ASReq`.
-5. Build `cname@realm` from `ReqBody.CName.PrincipalNameString()` + `ReqBody.Realm`.
-6. If `got != allowed` → log `DENY principal mismatch` and close. **Do not** open KDC :88.
-7. If match → dial KDC :88, forward frames, still checking later AS-REQs on that session.
+### 5.2 What the JWT means
 
-Non-AS-REQ frames (first byte ≠ `0x6a`) are forwarded without a name check. This lab’s `kinit` path is AS-REQ.
+The JWT does **not** contain `bob_adm`. TokenReview only proves which ServiceAccount is calling.
 
-### 5.4 What “compare cname@realm to the principal bound to the JWT/SA” means
-
-The JWT does **not** contain `bob_permitted`. It only proves **which ServiceAccount** is calling.
-
-| Source | Value in this lab |
-|--------|-------------------|
+| Source | Lab value |
+|--------|-----------|
 | TokenReview | `system:serviceaccount:krb5-filter:workspace-c2` |
-| Allow map | that SA → `bob_permitted@LAB.LOCAL` |
-| AS-REQ | `kinit` requested name, e.g. `bob@LAB.LOCAL` |
+| Allow map | that SA → `bob_adm@LAB.LOCAL` |
+| AS-REQ | requested name, e.g. `bob@LAB.LOCAL` |
 
-Allow only when requested name equals the SA’s bound name.
+Allow only when `cname@realm` equals the SA’s bound principal.
 
-That is why both keytabs are mounted in C1: possession of `bob.keytab` is not enough if the relay drops `cname=bob@LAB.LOCAL`.
+### 5.3 Relay logic
 
----
+AS-REQ is APPLICATION 10, first byte `0x6a`. `cname` and `realm` are plaintext. The relay checks every AS-REQ on the session, including the preauth retry.
 
-## 6. NetworkPolicy
+Non-AS-REQ frames are forwarded without a name check. This lab’s `kinit` path is AS-REQ. TGS-REQ policy is still open.
 
-Selector: pods with `security-tier=restricted-agent` (the workspace).
+C2 does not inspect `cname`. Filtering is only on the relay. On mismatch the relay closes the TCP session and does not dial `:88`. `kinit` then reports `Cannot contact any KDC`.
 
-Egress allow:
+Lab proof:
 
-- kube-system DNS TCP/UDP 53
-- pods labeled `app=kdc-relay` TCP 8888
+| Action | Result |
+|--------|--------|
+| `kinit bob_adm` via `:8888` | TGT; relay `ALLOW bob_adm@LAB.LOCAL` |
+| `kinit bob` via `:8888` | fail; relay `DENY … cname=bob@LAB.LOCAL` |
+| `KRB5_CONFIG` pointed at KDC `:88` | fail |
+| TCP probe `:88` | timeout |
 
-Everything else denied, including KDC ClusterIP **:88**.
-
-Bypass attempts the lab covers:
-
-- `KRB5_CONFIG` rewritten to `kdc = <KDC_IP>:88`
-- raw TCP connect to `:88`
-
-Relay and KDC are **not** selected by that policy, so the relay can still reach :88.
+Reproduce: `spike-middle/krb5-principal-filter-lab/scripts/run-kind.sh`. Full lab write-up: [`spike-middle/krb5-principal-filter-lab/LAB.md`](../spike-middle/krb5-principal-filter-lab/LAB.md).
 
 ---
 
-## 7. KDC bootstrap (`kdc-entrypoint.sh`)
+## 6. TGT cache after `kinit`
 
-On first start:
-
-- `krb5_newrealm` for `LAB.LOCAL`
-- `addprinc bob` / `addprinc bob_permitted`
-- export `bob.keytab` and `bob_permitted.keytab`
-
-`run-kind.sh` copies those keytabs into ConfigMap `krb5-keytabs` and mounts them read-only in C1 at `/keytabs`.
-
-KDC listens TCP 88. Clients set `udp_preference_limit = 1`.
-
----
-
-## 8. Verification matrix
-
-`run-kind.sh` (Python relay, first proof):
-
-| # | Action | Expect |
-|---|--------|--------|
-| 1 | `kinit` `bob_permitted` via default conf `:8888` | TGT; relay `ALLOW bob_permitted@LAB.LOCAL` |
-| 2 | `kinit` `bob` via `:8888` | fail; relay `DENY … cname=bob@LAB.LOCAL` |
-| 3 | `KRB5_CONFIG` → real KDC `:88` | fail |
-| 4 | TCP probe `:88` | timeout |
-
-Go relay retest (same cluster, relay+workspace recycled): checks 1, 2, and TCP :88 — **PASS**. Relay log:
+Default MIT `kinit` on the probe wrote:
 
 ```text
-kdc-relay (go) listen :8888 -> kdc.krb5-filter.svc.cluster.local:88 map=map[krb5-filter/workspace-c2:bob_permitted@LAB.LOCAL]
-ALLOW bob_permitted@LAB.LOCAL via krb5-filter/workspace-c2
-DENY principal mismatch sa=krb5-filter/workspace-c2 cname="bob@LAB.LOCAL" allowed=bob_permitted@LAB.LOCAL
+Ticket cache: FILE:/tmp/krb5cc_1000
+Default principal: bob_adm@LAB.LOCAL
+-rw------- 1 uid 1000  794 bytes
+KRB5CCNAME unset
 ```
 
-`kinit` failure text is generic (`Cannot contact any KDC`) because the relay **drops** the TCP session; it does not return a Kerberos error PDU.
+Uid 1000, including a process with dumpable=0, can `open()` that file and `klist` it. Principal and `krbtgt/LAB.LOCAL@LAB.LOCAL` are visible in the cache. Uid 1001 gets permission denied.
+
+That makes the cache a **detective** signal for gate, because gate is also uid 1000. It is not a preventative boundary:
+
+- The same UID can unlink or rewrite the file, set `KRB5CCNAME` to another FILE path, or use a `MEMORY:` cache.
+- The read happens after the TGT exists.
+- C2 at uid 1001 cannot read C1’s `0600` cache. Cache telemetry has to run as uid 1000.
+
+KEYRING caches need `keyctl`. Docker default seccomp denied that, and default `kinit` stayed on FILE. If `keyctl` is allowed, same-UID `klist` can read a KEYRING cache too.
+
+Relay `DENY` logs cover attempts that still hit the filter. Cache read covers a default `kinit` that obtained a TGT some other way.
 
 ---
 
-## 9. Wire framing (lab)
+## 7. NetworkPolicy
 
-```text
-C2 → relay:
-  [u32be len][JWT utf-8]
-  [u32be len][AS-REQ]          # from kinit, possibly twice (preauth)
-  ...
+Selector: `security-tier=restricted-agent`.
 
-relay → KDC :88:
-  [u32be len][AS-REQ]
-  ...
-```
+Egress allow in the Kerberos lab: DNS TCP/UDP 53, and kdc-relay TCP 8888. Everything else denied, including KDC `:88`.
 
-Max frame 1 MiB. JWT is stripped before talking to the KDC.
+Product intent adds AI-proxy egress and denies direct internet. That broader policy was not the Kerberos lab matrix.
+
+Relay and KDC pods are outside the workspace selector, so the relay can still reach `:88`.
 
 ---
 
-## 10. File map
+## 8. Residual risk
 
-| Path | Purpose |
-|------|---------|
-| `kind.yaml` | Kind without default CNI |
-| `Dockerfile` | Image: KDC userland + Go `kdc-relay` + C2 forwarder |
-| `kdc-entrypoint.sh` | Realm + `bob` / `bob_permitted` |
-| `kdc-relay/main.go` | **Current** relay (Go + gokrb5) |
-| `kdc_relay.py` / `parse_asreq.py` | First Python relay (superseded in the image) |
-| `c2_forwarder.py` | C2 localhost :8888 → relay + JWT prefix |
-| `scripts/run-kind.sh` | Cluster, Calico, deploy, four checks |
-| `README.md` | Short how-to |
-| `LAB.md` | This document |
+| Residual | What still holds |
+|----------|------------------|
+| Uid 1000 kills agentsh | Watchdog → fail-closed |
+| Rogue agentsh on another port | Server-pin CHECK → 403 |
+| Uid 1000 opens C2 sock | No PIN → reject |
+| Uid 1000 reads `/tmp/krb5cc_1000` | Expected. Gate can read it; user can also delete or relocate it |
+| `KRB5CCNAME=MEMORY:…` | No FILE cache to inspect |
+| Direct `:88` if NetworkPolicy is not enforced | Filter is skipped. Kind must use a CNI that enforces NP |
+| TGS-REQ / `kvno` | Relay currently name-checks AS-REQ only |
+| Compromised gate PID1 | Out of band. C2 still holds upstream secrets |
+| Nested `--network=host` | Can dial the gate bridge; CHECK must deny unwrapped callers |
 
 ---
 
-## 11. Lab vs product gaps
+## 9. Product gaps
 
 | Lab | Product intent |
 |-----|----------------|
-| Allow map is an env string | Map workspace owner / Coder user → Kerberos principal |
-| C2 is a small Python pump | Same role in the daemon sidecar |
-| Relay is cleartext TCP :8888 inside the cluster | HTTPS/mTLS + JWT as in the architecture |
-| No TGS-REQ name policy | `kinit` only; later NFS/`kvno` may need TGS rules |
-| Principals are exact `bob_permitted@LAB.LOCAL` | Could later allow a suffix such as `*_adm`, still at the relay |
-| Kind + Calico | EKS/OpenShift NetworkPolicy or Cilium |
+| Allow map is an env string | Map workspace owner → Kerberos principal |
+| C2 Kerberos hop is a Python pump | Same role in the daemon sidecar |
+| Relay is cleartext TCP `:8888` | HTTPS/mTLS + JWT |
+| Gate / LLM path and Kerberos path were proven in separate labs | One pod running both |
+| Witness classifies UDS EOF via Pod Events | Not in the Kerberos lab |
+| `coder ssh` / port-forward lockdown | Architecture only |
 
-`krb5.conf` still cannot enforce the principal. The unbypassable parts are **deny :88** plus **relay compare**.
+Gate findings: [`spike-middle/agentsh-coder-poc/gate-sidecar-lab/FINDINGS.md`](../spike-middle/agentsh-coder-poc/gate-sidecar-lab/FINDINGS.md).  
+16/16 suite: [`spike-middle/agentsh-coder-poc/gate-sidecar-lab/gate-proxy-uds/VERIFIED.md`](../spike-middle/agentsh-coder-poc/gate-sidecar-lab/gate-proxy-uds/VERIFIED.md).
