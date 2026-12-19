@@ -223,16 +223,5 @@ Relay and KDC pods are outside the workspace selector, so the relay can still re
 
 ---
 
-## 9. Product gaps
-
-| Lab | Product intent |
-|-----|----------------|
-| Allow map is an env string | Map workspace owner → Kerberos principal |
-| C2 Kerberos hop is a Python pump | Same role in the daemon sidecar |
-| Relay is cleartext TCP `:8888` | HTTPS/mTLS + JWT |
-| Gate / LLM path and Kerberos path were proven in separate labs | One pod running both |
-| Witness classifies UDS EOF via Pod Events | Not in the Kerberos lab |
-| `coder ssh` / port-forward lockdown | Architecture only |
-
 Gate findings: [`spike-middle/agentsh-coder-poc/gate-sidecar-lab/FINDINGS.md`](../spike-middle/agentsh-coder-poc/gate-sidecar-lab/FINDINGS.md).  
 16/16 suite: [`spike-middle/agentsh-coder-poc/gate-sidecar-lab/gate-proxy-uds/VERIFIED.md`](../spike-middle/agentsh-coder-poc/gate-sidecar-lab/gate-proxy-uds/VERIFIED.md).
